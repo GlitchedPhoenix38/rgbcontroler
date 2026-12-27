@@ -2,7 +2,7 @@
 
 A lightweight Python 3 Tkinter app for controlling keyboard lighting on ASUS TUF laptops on Linux, including Zorin OS and Ubuntu-based distributions.
 
-The app uses Linux sysfs LED interfaces under `/sys/class/leds/` and detects exposed ASUS keyboard capabilities dynamically. Many ASUS laptops expose only keyboard brightness through `asus-nb-wmi` or `asus-wmi`; in that case the app keeps brightness control enabled and disables RGB controls.
+The app uses Linux sysfs LED interfaces under `/sys/class/leds/` and detects exposed keyboard backlights by their LED function name, not vendor name alone. It never selects unrelated status indicators as a fallback. Many ASUS laptops expose only keyboard brightness through `asus-nb-wmi` or `asus-wmi`; in that case the app keeps brightness control enabled and disables RGB controls.
 
 ## Files
 
@@ -55,7 +55,7 @@ sudo python3 main.py
 
 Linux support varies by ASUS model and kernel version.
 
-- If RGB color paths are exposed, static color and software animations are enabled.
+- If complete RGB color paths are exposed, static color and software animations are enabled. For a multicolor LED, the app validates the three advertised RGB channels, their order in `multi_index`, and their intensity limits before writing. A device with missing or ambiguous metadata stays brightness-only.
 - If only brightness is exposed, the app shows: `Only brightness or limited modes supported on this device`.
 - If kernel LED triggers are exposed through a `trigger` file, the controller can detect available modes, though most ASUS TUF laptops expose brightness only through standard sysfs.
 
@@ -66,7 +66,22 @@ ls /sys/class/leds/
 lsmod | grep -E 'asus_nb_wmi|asus_wmi'
 ```
 
-Common keyboard LED names include `asus::kbd_backlight`, `input*::capslock`, and model-specific ASUS/Aura entries.
+A typical keyboard backlight is `asus::kbd_backlight`. Entries such as `input*::capslock` are indicators, not keyboard backlights, and are deliberately ignored.
+
+## Test without any keyboard hardware
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The controller tests use disposable synthetic LED directories and mock kernel
+module discovery. They never access real sysfs devices or change your hardware.
+The application first prefers clearly named ASUS keyboard backlights, then
+full-keyboard over zoned devices, and then RGB-capable hardware among otherwise
+equivalent candidates. A missing or unrecognized keyboard function disables control.
+
+References: [Linux LED class naming](https://docs.kernel.org/leds/leds-class.html)
+and [multicolor LED class channel metadata](https://docs.kernel.org/leds/leds-class-multicolor.html).
 
 ## Safety
 

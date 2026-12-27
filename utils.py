@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 
@@ -20,14 +21,18 @@ def setup_logging() -> None:
 def read_text(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8").strip()
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         logging.debug("Could not read %s: %s", path, exc)
         return None
 
 
 def write_text(path: Path, value: str | int) -> bool:
     try:
-        path.write_text(f"{value}\n", encoding="utf-8")
+        # A vanished sysfs attribute must not become a newly created file.
+        # O_TRUNC retains the previous write semantics without O_CREAT.
+        fd = os.open(path, os.O_WRONLY | os.O_TRUNC)
+        with os.fdopen(fd, "w", encoding="utf-8") as target:
+            target.write(f"{value}\n")
         return True
     except PermissionError as exc:
         logging.error("Permission denied writing %s: %s", path, exc)

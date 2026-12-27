@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
+import re
 import subprocess
 
 from utils import clamp, read_text, write_text
@@ -21,6 +22,8 @@ class LedDevice:
     max_brightness: int = 3
     color_paths: dict[str, Path] = field(default_factory=dict)
     multi_intensity_path: Path | None = None
+    multi_index: tuple[str, ...] = ()
+    multi_limits: tuple[int, ...] = ()
     trigger_path: Path | None = None
 
     @property
@@ -28,9 +31,15 @@ class LedDevice:
         return self.brightness_path is not None
 
     @property
+    def supports_multi_rgb(self) -> bool:
+        return (self.multi_intensity_path is not None and len(self.multi_index) == 3
+                and set(self.multi_index) == {"red", "green", "blue"}
+                and len(self.multi_limits) == 3 and all(limit > 0 for limit in self.multi_limits))
+
+    @property
     def supports_rgb(self) -> bool:
         channels = {"red", "green", "blue"}
-        return channels.issubset(self.color_paths) or self.multi_intensity_path is not None
+        return channels.issubset(self.color_paths) or self.supports_multi_rgb
 
     @property
     def supports_modes(self) -> bool:
@@ -53,7 +62,12 @@ class AsusKeyboardController:
     """Controls keyboard LEDs through Linux sysfs LED interfaces."""
 
     SYSFS_LEDS = Path("/sys/class/leds")
-    CANDIDATE_TERMS = ("kbd", "keyboard", "asus", "tuf", "aura")
+    # Linux LED class names identify their purpose in the final function
+    # component. A vendor name alone does not identify keyboard illumination.
+    KEYBOARD_FUNCTION = re.compile(
+        r"(?:(?:kbd|keyboard)[_-]backlight(?:-\d+|[_-]rgb)?"
+        r"|kbd_zoned_backlight-[a-z0-9][a-z0-9_-]*)"
+    )
 
     def __init__(self) -> None:
         self.device = self._detect_device()
@@ -64,49 +78,90 @@ class AsusKeyboardController:
         self.capabilities = self._build_capabilities()
         return self.capabilities
 
+    @staticmethod
+    def _led_function(name: str) -> str:
+        return name.casefold().rsplit(":", 1)[-1]
+
+    @classmethod
+    def _keyboard_led(cls, path: Path) -> bool:
+        return cls.KEYBOARD_FUNCTION.fullmatch(cls._led_function(path.name)) is not None
+
+    @classmethod
+    def _device_priority(cls, device: LedDevice) -> tuple[bool, bool, bool, bool]:
+        vendor = device.name.casefold().split(":", 1)[0]
+        is_asus = any(term in vendor for term in ("asus", "tuf", "aura"))
+        full_keyboard = not cls._led_function(device.name).startswith("kbd_zoned_backlight-")
+        return (is_asus, full_keyboard, device.supports_rgb, device.supports_brightness)
+
     def _detect_device(self) -> LedDevice | None:
-        if not self.SYSFS_LEDS.exists():
-            LOGGER.warning("%s does not exist", self.SYSFS_LEDS)
+        try:
+            devices = sorted(path for path in self.SYSFS_LEDS.iterdir() if path.is_dir())
+        except OSError as exc:
+            LOGGER.warning("Cannot list %s: %s", self.SYSFS_LEDS, exc)
             return None
 
-        devices = sorted(path for path in self.SYSFS_LEDS.iterdir() if path.is_dir())
-        candidates = [
-            path
-            for path in devices
-            if any(term in path.name.lower() for term in self.CANDIDATE_TERMS)
-        ]
-        search_order = candidates or devices
-
-        for path in search_order:
+        candidates = []
+        for path in devices:
+            if not self._keyboard_led(path):
+                continue
             device = self._inspect_led_device(path)
             if device.supports_rgb or device.supports_brightness:
-                LOGGER.info("Using LED device %s", device.name)
-                return device
+                candidates.append(device)
 
-        LOGGER.warning("No usable LED device found")
+        if candidates:
+            # Prefer a clearly named ASUS keyboard, then a full-keyboard
+            # device, then RGB where offered. Never fall back to another LED.
+            device = max(candidates, key=self._device_priority)
+            LOGGER.info("Using keyboard LED device %s", device.name)
+            return device
+
+        LOGGER.warning("No supported keyboard backlight LED device found")
         return None
+
+    @staticmethod
+    def _positive_int(value: str | None) -> int | None:
+        try:
+            number = int(value) if value is not None else 0
+            return number if number > 0 else None
+        except (TypeError, ValueError):
+            return None
 
     def _inspect_led_device(self, path: Path) -> LedDevice:
         brightness_path = path / "brightness"
-        max_value = read_text(path / "max_brightness")
+        max_value = self._positive_int(read_text(path / "max_brightness"))
         color_paths = {
             name: path / name
             for name in ("red", "green", "blue")
-            if (path / name).exists()
+            if (path / name).is_file()
         }
 
-        device = LedDevice(
+        # A multicolor class may have any channel order. Only enable RGB for
+        # an explicitly advertised three-channel red/green/blue layout.
+        multi_path = path / "multi_intensity"
+        index = tuple((read_text(path / "multi_index") or "").casefold().split())
+        limits: tuple[int, ...] = ()
+        if multi_path.is_file() and len(index) == 3 and set(index) == {"red", "green", "blue"}:
+            max_path = path / "multi_max_intensity"
+            if max_path.exists():
+                advertised = [self._positive_int(token) for token in (read_text(max_path) or "").split()]
+                if len(advertised) == 3 and all(n is not None for n in advertised):
+                    limits = tuple(n for n in advertised if n is not None)
+            elif max_value is not None:
+                # Earlier kernels use global max_brightness for all elements.
+                limits = (max_value,) * 3
+
+        multi_valid = len(limits) == 3
+        return LedDevice(
             name=path.name,
             path=path,
-            brightness_path=brightness_path if brightness_path.exists() else None,
-            max_brightness=int(max_value) if max_value and max_value.isdigit() else 3,
+            brightness_path=brightness_path if max_value is not None and brightness_path.is_file() else None,
+            max_brightness=max_value or 3,
             color_paths=color_paths,
-            multi_intensity_path=(path / "multi_intensity")
-            if (path / "multi_intensity").exists()
-            else None,
-            trigger_path=(path / "trigger") if (path / "trigger").exists() else None,
+            multi_intensity_path=multi_path if multi_valid else None,
+            multi_index=index if multi_valid else (),
+            multi_limits=limits,
+            trigger_path=(path / "trigger") if (path / "trigger").is_file() else None,
         )
-        return device
 
     def _build_capabilities(self) -> Capabilities:
         module_loaded = self._module_loaded("asus_nb_wmi") or self._module_loaded("asus_wmi")
@@ -122,7 +177,7 @@ class AsusKeyboardController:
             device_name=self.device.name,
             supports_brightness=self.device.supports_brightness,
             supports_rgb=self.device.supports_rgb,
-            supports_modes=self.device.supports_modes,
+            supports_modes=bool(modes),
             max_brightness=self.device.max_brightness,
             available_modes=modes,
             module_loaded=module_loaded,
@@ -148,17 +203,19 @@ class AsusKeyboardController:
         text = read_text(trigger_path)
         if not text:
             return []
-        return [item.strip("[]") for item in text.split()]
+        return [mode for item in text.split() if (mode := item.strip("[]"))]
 
     def set_brightness(self, value: int) -> bool:
-        if self.device is None or self.device.brightness_path is None:
+        device = self.device
+        if device is None or device.brightness_path is None:
             LOGGER.warning("Brightness requested but no brightness path is available")
             return False
-        value = clamp(int(value), 0, self.device.max_brightness)
-        return write_text(self.device.brightness_path, value)
+        value = clamp(int(value), 0, device.max_brightness)
+        return write_text(device.brightness_path, value)
 
     def set_rgb(self, red: int, green: int, blue: int) -> bool:
-        if self.device is None or not self.device.supports_rgb:
+        device = self.device
+        if device is None or not device.supports_rgb:
             LOGGER.warning("RGB requested but RGB control is unavailable")
             return False
 
@@ -166,21 +223,27 @@ class AsusKeyboardController:
         green = clamp(int(green), 0, 255)
         blue = clamp(int(blue), 0, 255)
 
-        if self.device.multi_intensity_path is not None:
-            return write_text(self.device.multi_intensity_path, f"{red} {green} {blue}")
+        if device.supports_multi_rgb and device.multi_intensity_path is not None:
+            colors = {"red": red, "green": green, "blue": blue}
+            values = [
+                (colors[channel] * limit + 127) // 255
+                for channel, limit in zip(device.multi_index, device.multi_limits)
+            ]
+            return write_text(device.multi_intensity_path, " ".join(map(str, values)))
 
         results = [
-            write_text(self.device.color_paths["red"], red),
-            write_text(self.device.color_paths["green"], green),
-            write_text(self.device.color_paths["blue"], blue),
+            write_text(device.color_paths["red"], red),
+            write_text(device.color_paths["green"], green),
+            write_text(device.color_paths["blue"], blue),
         ]
         return all(results)
 
     def set_mode(self, mode: str) -> bool:
-        if self.device is None or self.device.trigger_path is None:
+        device = self.device
+        if device is None or device.trigger_path is None:
             LOGGER.warning("Mode requested but trigger path is unavailable")
             return False
-        if self.capabilities.available_modes and mode not in self.capabilities.available_modes:
+        if mode not in self._read_triggers(device.trigger_path):
             LOGGER.warning("Unsupported mode requested: %s", mode)
             return False
-        return write_text(self.device.trigger_path, mode)
+        return write_text(device.trigger_path, mode)
